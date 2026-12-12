@@ -3,6 +3,8 @@ package nlp
 import (
 	"reflect"
 	"testing"
+
+	"ragflow/internal/engine"
 )
 
 // Retrieval projects engine q_<dim>_vec fields under "vector". Parent
@@ -37,6 +39,32 @@ func TestParentExpansionPreservesChildVectorProvenance(t *testing.T) {
 			}
 			if got[0]["vector_chunk_id"] != "child-a" {
 				t.Errorf("deferred hydration source = %#v, want child-a", got[0]["vector_chunk_id"])
+			}
+		})
+	}
+}
+
+func TestParentExpansionUsesStoredOpenGaussVectorWhenAvailable(t *testing.T) {
+	childVector := []float64{0.6, 0.8}
+	parentVector := []float64{1, 0}
+	for _, tc := range []struct {
+		name         string
+		stored, want []float64
+		source       string
+	}{
+		{"stored", parentVector, parentVector, "parent"},
+		{"placeholder", []float64{0, 0}, childVector, "child"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &parentChunkScopeEngine{engineType: engine.EngineOpenGauss, parentChunk: map[string]any{
+				"id": "parent", "doc_id": "doc", "kb_id": "kb", "q_2_vec": tc.stored,
+			}}
+			got := RetrievalByChildren([]map[string]any{{
+				"chunk_id": "child", "mom_id": "parent", "doc_id": "doc", "kb_id": "kb",
+				"similarity": 0.9, "vector": childVector,
+			}}, []string{"tenant"}, e, t.Context())
+			if len(got) != 1 || got[0]["chunk_id"] != "parent" || !reflect.DeepEqual(got[0]["vector"], tc.want) || ChunkVectorID(got[0]) != tc.source {
+				t.Fatalf("wrong vector or source for %s parent: %#v", tc.name, got)
 			}
 		})
 	}

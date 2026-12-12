@@ -215,8 +215,8 @@ func TestMistralOCRFileDetectsPDFWithLeadingBytes(t *testing.T) {
 }
 
 func TestMistralOCRMimeTypeDropsParameters(t *testing.T) {
-	if got := mistralOCRMimeType([]byte("plain text, not a document")); got != "text/plain" {
-		t.Errorf("mistralOCRMimeType(text) = %q, want text/plain", got)
+	if got := ocrMIMEType([]byte("plain text, not a document")); got != "text/plain" {
+		t.Errorf("ocrMIMEType(text) = %q, want text/plain", got)
 	}
 }
 
@@ -225,12 +225,12 @@ func TestMistralOCRMimeTypeDropsParameters(t *testing.T) {
 // header window.
 func TestMistralOCRMimeTypePrefersImageSignature(t *testing.T) {
 	png := append([]byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, 0x49, 0x48, 0x44, 0x52}, []byte("tEXt%PDF-1.4")...)
-	if got := mistralOCRMimeType(png); got != "image/png" {
-		t.Errorf("mistralOCRMimeType(png with %%PDF-) = %q, want image/png", got)
+	if got := ocrMIMEType(png); got != "image/png" {
+		t.Errorf("ocrMIMEType(png with %%PDF-) = %q, want image/png", got)
 	}
 	jpeg := append([]byte{0xFF, 0xD8, 0xFF, 0xE0}, []byte("JFIF %PDF-1.7")...)
-	if got := mistralOCRMimeType(jpeg); got != "image/jpeg" {
-		t.Errorf("mistralOCRMimeType(jpeg with %%PDF-) = %q, want image/jpeg", got)
+	if got := ocrMIMEType(jpeg); got != "image/jpeg" {
+		t.Errorf("ocrMIMEType(jpeg with %%PDF-) = %q, want image/jpeg", got)
 	}
 }
 
@@ -248,7 +248,7 @@ func TestMistralOCRMarkdownRendersTitleBlocksAsHeadings(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	want := "# Annual Report\n\n## Summary\n\n# Plain Title\n\nBody text."
-	if got := result.markdown(); got != want {
+	if got := result.Pages[0].markdown(); got != want {
 		t.Fatalf("markdown =\n%q\nwant\n%q", got, want)
 	}
 }
@@ -282,16 +282,31 @@ func TestMistralOCRFileJoinsPagesAndInlinesTables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OCRFile: %v", err)
 	}
-	want := strings.Join([]string{
-		"# Title",
-		"hello world",
-		"<table><tr><td>a</td></tr></table>",
-		"## Second",
-		"<table><tr><td>b</td></tr></table>",
-		"closing",
-	}, "\n\n")
+	wantPages := []string{
+		"# Title\n\nhello world\n\n<table><tr><td>a</td></tr></table>",
+		"## Second\n\n<table><tr><td>b</td></tr></table>\n\nclosing",
+	}
+	want := strings.Join(wantPages, "\n\n")
 	if got := *resp.Text; got != want {
 		t.Fatalf("text =\n%s\nwant\n%s", got, want)
+	}
+	if len(resp.Pages) != len(wantPages) {
+		t.Fatalf("OCR pages = %v, want %d", resp.Pages, len(wantPages))
+	}
+	for i, page := range resp.Pages {
+		if page.Index != i || !page.KeepPagePosition || !reflect.DeepEqual(page.Blocks, []OCRBlock{{Text: wantPages[i]}}) {
+			t.Errorf("unexpected OCR page %d: %+v", i, page)
+		}
+	}
+}
+
+func TestMistralOCRRejectsMissingPageIndex(t *testing.T) {
+	var response mistralOCRResponse
+	if err := json.Unmarshal([]byte(`{"pages":[{"markdown":"body"}]}`), &response); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := response.fileResponse(); err == nil || !strings.Contains(err.Error(), "invalid page index") {
+		t.Fatalf("error = %v, want invalid page index", err)
 	}
 }
 

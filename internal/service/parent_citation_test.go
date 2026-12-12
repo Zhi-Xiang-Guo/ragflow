@@ -17,6 +17,8 @@ type parentCitationEngine struct {
 	fetch   *types.SearchRequest
 }
 
+func (*parentCitationEngine) GetType() string { return string(engine.EngineElasticsearch) }
+
 func (e *parentCitationEngine) Search(_ context.Context, req *types.SearchRequest) (*types.SearchResult, error) {
 	if req.IncludeUnavailable {
 		return &types.SearchResult{Chunks: []map[string]interface{}{{

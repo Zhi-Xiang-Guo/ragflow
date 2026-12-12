@@ -572,8 +572,8 @@ func TestCropImageChunks_DistinctIdsForSameTextMedia(t *testing.T) {
 }
 
 // TestCropImageChunks_SkipsEmptyTextMedia verifies that a media chunk whose
-// finalized text is empty — no caption, no vision description, no media
-// context — is NOT cropped or uploaded. Such a chunk is not retrievable
+// finalized text is empty - no caption, no vision description, no media
+// context - is NOT cropped or uploaded. Such a chunk is not retrievable
 // (its embedding would be the empty-string vector) and, under the old
 // behavior, collapsed every captionless image/table in a document onto the
 // same canonical id ChunkID(docID, ""), overwriting each other's MinIO
@@ -592,13 +592,13 @@ func TestCropImageChunks_SkipsEmptyTextMedia(t *testing.T) {
 	t.Cleanup(func() { ChunkImageUploader = orig })
 
 	eng := mockCropEngine{}
-	pos := jsonPositions(t, []float64{1, 10, 100, 10, 100})
+	posA := jsonPositions(t, []float64{1, 10, 100, 10, 100})
+	posB := jsonPositions(t, []float64{1, 200, 300, 400, 500})
+	posC := jsonPositions(t, []float64{2, 10, 80, 20, 90})
 	emptyMedia := []schema.ChunkDoc{
-		{DocType: "image", PDFPositions: pos},                                     // no text
-		{DocType: "table", PDFPositions: pos},                                     // no text
-		{DocType: "image", Text: "@@1\t2##", PDFPositions: pos},                   // position tag only, no body
-		{DocType: "table", ContextAbove: "", ContextBelow: "", PDFPositions: pos}, // explicit empty
-		{DocType: "image", PDFPositions: pos},                                     // doc-type fallback, no text
+		{DocType: "image", PDFPositions: posA},
+		{DocType: "table", PDFPositions: posB},
+		{DocType: "image", Text: "@@1\t2##", PDFPositions: posC},
 	}
 	out := cropImageChunks(ctx, eng, emptyMedia)
 	if len(out) != len(emptyMedia) {
@@ -618,7 +618,7 @@ func TestCropImageChunks_SkipsEmptyTextMedia(t *testing.T) {
 
 	// Sanity: a captioned media chunk is still cropped and uploaded.
 	captioned := []schema.ChunkDoc{
-		{DocType: "image", Text: "a real figure caption", PDFPositions: pos},
+		{DocType: "image", Text: "a real figure caption", PDFPositions: posA},
 	}
 	out2 := cropImageChunks(ctx, eng, captioned)
 	if len(out2) != 1 {
@@ -635,6 +635,28 @@ func TestCropImageChunks_SkipsEmptyTextMedia(t *testing.T) {
 	}
 	if out2[0].Image != "" {
 		t.Errorf("captioned chunk Image = %q, want cleared after upload", out2[0].Image)
+	}
+}
+
+func TestFinalizeGeneralChunks_DropsUncroppedPositionOnlyMedia(t *testing.T) {
+	pos := jsonPositions(t, []float64{1, 10, 100, 10, 100})
+	uncropped := []schema.ChunkDoc{{DocType: "image", PDFPositions: pos}}
+	if kept := finalizeGeneralChunks(uncropped, nil); len(kept) != 0 {
+		t.Fatalf("finalize kept %d, want uncropped position-only media dropped", len(kept))
+	}
+}
+
+func TestCanonicalChunkIDUsesRegionForCaptionlessPositionedMedia(t *testing.T) {
+	pos := jsonPositions(t, []float64{1, 10, 100, 10, 100})
+	ck := schema.ChunkDoc{
+		DocType:      "image",
+		PDFPositions: pos,
+		Image:        "data:image/png;base64,QUFBQQ==",
+	}
+	regionID := canonicalChunkID("doc1", ck)
+	payloadID := common.ChunkID("doc1", mediaChunkIdentity(ck.Image, "", nil))
+	if regionID == payloadID {
+		t.Fatalf("region id %q must differ from payload hash id %q", regionID, payloadID)
 	}
 }
 
@@ -685,5 +707,93 @@ func TestCropImageChunks_StreamingUploadUsesCanonicalID(t *testing.T) {
 	}
 	if out[0].ImgID != "kb1-"+wantID {
 		t.Errorf("ImgID = %q, want %q", out[0].ImgID, "kb1-"+wantID)
+	}
+}
+
+type pageTrackingCropEngine struct {
+	mockCropEngine
+	mu       sync.Mutex
+	rendered map[int]bool
+}
+
+func (e *pageTrackingCropEngine) RenderPageImage(pageIdx int, scale float64) (image.Image, error) {
+	e.mu.Lock()
+	if e.rendered == nil {
+		e.rendered = make(map[int]bool)
+	}
+	e.rendered[pageIdx] = true
+	e.mu.Unlock()
+	return e.mockCropEngine.RenderPageImage(pageIdx, scale)
+}
+
+func TestLimitCropPositions(t *testing.T) {
+	in := []deepdoctype.Position{
+		{PageNumbers: []int{-1}, Left: 10, Right: 50, Top: 10, Bottom: 50},
+		{PageNumbers: []int{0}, Left: 10, Right: 10, Top: 10, Bottom: 50},
+		{PageNumbers: []int{0}, Left: 10, Right: 50, Top: 10, Bottom: 50},
+		{PageNumbers: []int{1}, Left: 10, Right: 50, Top: 10, Bottom: 50},
+		{PageNumbers: []int{2}, Left: 10, Right: 50, Top: 10, Bottom: 50},
+		{PageNumbers: []int{3, 4, 5, 6}, Left: 10, Right: 50, Top: 10, Bottom: 50},
+		{PageNumbers: []int{7}, Left: 10, Right: 50, Top: 10, Bottom: 50},
+		{PageNumbers: []int{2}, Left: 60, Right: 90, Top: 60, Bottom: 90},
+	}
+	got := limitCropPositions(in, 5)
+	if len(got) != 5 {
+		t.Fatalf("len(limitCropPositions) = %d, want 5", len(got))
+	}
+	if len(got[3].PageNumbers) != 2 || got[3].PageNumbers[0] != 3 || got[3].PageNumbers[1] != 4 {
+		t.Fatalf("trimmed spanning PageNumbers = %v, want [3 4]", got[3].PageNumbers)
+	}
+	if len(got[4].PageNumbers) != 1 || got[4].PageNumbers[0] != 2 || got[4].Left != 60 {
+		t.Fatalf("trailing region on already-selected page = %+v, want page 2 Left=60", got[4])
+	}
+	if len(in[5].PageNumbers) != 4 {
+		t.Fatalf("limitCropPositions mutated input slice PageNumbers to %v", in[5].PageNumbers)
+	}
+}
+
+func TestCropImageChunks_CapsPreviewPagesAndMergesTextPositions(t *testing.T) {
+	ctx := withIngestionGlobals(t, "kb1", "doc1")
+
+	rec := &recordingUploader{}
+	orig := ChunkImageUploader
+	ChunkImageUploader = rec.upload
+	t.Cleanup(func() { ChunkImageUploader = orig })
+
+	eng := &pageTrackingCropEngine{}
+	in := schema.ChunkDoc{
+		DocType: "text",
+		Text:    "multi-page text",
+		PDFPositions: jsonPositions(t,
+			[]float64{1, 10, 100, 10, 100},
+			[]float64{2, 10, 100, 10, 100},
+			[]float64{3, 10, 100, 10, 100},
+		),
+		Positions: jsonPositions(t,
+			[]float64{4, 10, 100, 10, 100},
+			[]float64{5, 10, 100, 10, 100},
+			[]float64{6, 10, 100, 10, 100},
+			[]float64{7, 10, 100, 10, 100},
+		),
+	}
+	out := cropImageChunks(ctx, eng, []schema.ChunkDoc{in})
+	if len(out) != 1 || len(rec.calls) != 1 {
+		t.Fatalf("out=%d uploads=%d, want 1 and 1", len(out), len(rec.calls))
+	}
+	if len(eng.rendered) != maxChunkPreviewPages {
+		t.Fatalf("rendered %d distinct pages %v, want %d", len(eng.rendered), eng.rendered, maxChunkPreviewPages)
+	}
+	for pn := 0; pn < maxChunkPreviewPages; pn++ {
+		if !eng.rendered[pn] {
+			t.Fatalf("expected 0-based page %d (including positions-only pages) to be rendered; got %v", pn, eng.rendered)
+		}
+	}
+	for pn := maxChunkPreviewPages; pn < 7; pn++ {
+		if eng.rendered[pn] {
+			t.Fatalf("expected 0-based page %d beyond cap not to be rendered; got %v", pn, eng.rendered)
+		}
+	}
+	if string(out[0].PDFPositions) != string(in.PDFPositions) || string(out[0].Positions) != string(in.Positions) {
+		t.Fatalf("expected chunk metadata positions to remain unmodified")
 	}
 }

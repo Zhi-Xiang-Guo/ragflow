@@ -49,8 +49,8 @@ func componentCtx(t *testing.T, method, path, body string) (*gin.Context, *httpt
 	c.Set("user", &entity.User{ID: "u-1"})
 	// The auth middleware attaches the permission subject in production; the
 	// enterprise policy needs the tenant from it, so mirror that here.
-	c.Request = c.Request.WithContext(permission.WithSubject(
-		c.Request.Context(), permission.Subject{UserID: "u-1", TenantID: "u-1"}))
+	c.Request = c.Request.WithContext(permission.WithIdentity(
+		c.Request.Context(), "u-1", "u-1"))
 	return c, w
 }
 
@@ -339,6 +339,45 @@ func TestDebugComponent_SeedsSysInputsIntoCanvasState(t *testing.T) {
 	}
 	if env.Data["canvas_id"] != "c1" {
 		t.Errorf("data.canvas_id = %v, want loaded canvas c1", env.Data["canvas_id"])
+	}
+}
+
+type debugFlagComponent struct{}
+
+func (debugFlagComponent) Invoke(ctx context.Context, _ *gorm.DB, _ map[string]any) (map[string]any, error) {
+	return map[string]any{"debug": agentruntime.IsComponentDebug(ctx)}, nil
+}
+
+// Components such as Octen read the submitted form values only in debug runs.
+func TestDebugComponent_MarksContextAsComponentDebug(t *testing.T) {
+	origFactory := agentruntime.DefaultFactory()
+	agentruntime.SetDefaultFactory(func(name string, _ map[string]any) (agentruntime.Component, error) {
+		if name != "Probe" {
+			return nil, errors.New("unexpected component name: " + name)
+		}
+		return debugFlagComponent{}, nil
+	})
+	t.Cleanup(func() { agentruntime.SetDefaultFactory(origFactory) })
+
+	cv := &entity.UserCanvas{
+		ID: "c1",
+		DSL: map[string]any{"components": map[string]any{
+			"probe": map[string]any{"obj": map[string]any{"component_name": "Probe", "params": map[string]any{}}},
+		}},
+	}
+	h := &AgentHandler{loader: &fakeCanvasLoader{canvas: cv}}
+	c, w := componentCtx(t, "POST", "/api/v1/agents/c1/components/probe/debug", `{"params":{}}`)
+	c.Params = gin.Params{{Key: "canvas_id", Value: "c1"}, {Key: "component_id", Value: "probe"}}
+	h.DebugComponent(c)
+
+	var env struct {
+		Data map[string]interface{} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode: %v (body=%s)", err, w.Body.String())
+	}
+	if env.Data["debug"] != true {
+		t.Fatalf("data.debug = %v, want true; body=%s", env.Data["debug"], w.Body.String())
 	}
 }
 
