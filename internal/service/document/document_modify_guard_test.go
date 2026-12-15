@@ -44,7 +44,7 @@ func TestBatchUpdateDocumentStatusChecksEachTask(t *testing.T) {
 					t.Fatal(err)
 				}
 				svc := testDocumentService(t)
-				result, code, err := svc.BatchUpdateDocumentStatus(documentTestContext(t.Context()), "kb-1", status, ids)
+				result, code, err := svc.BatchUpdateDocumentStatus(documentTestContext(t.Context()), "kb-1", status, append(ids, "idle"))
 				if err == nil || code != common.CodeServerError {
 					t.Fatalf("expected partial failure, got code=%v err=%v", code, err)
 				}
@@ -78,19 +78,20 @@ func TestBatchUpdateDocumentStatusChecksEachTask(t *testing.T) {
 // no task, COMPLETED, STOPPED, and FAILED may be edited.
 func TestValidateDocumentModifiable_TaskStatuses(t *testing.T) {
 	cases := []struct {
-		name       string
-		taskStatus *string
-		wantCode   common.ErrorCode
-		wantErr    bool
+		name            string
+		taskStatus      *string
+		wantCode        common.ErrorCode
+		wantErr         bool
+		wantStatusLabel string
 	}{
-		{"no task defaults to unstart", nil, common.CodeSuccess, false},
-		{"created rejected", sptr(common.CREATED), common.CodeDataError, true},
-		{"scheduled rejected", sptr(common.SCHEDULED), common.CodeDataError, true},
-		{"running rejected", sptr(common.RUNNING), common.CodeDataError, true},
-		{"stopping rejected", sptr(common.STOPPING), common.CodeDataError, true},
-		{"completed editable", sptr(common.COMPLETED), common.CodeSuccess, false},
-		{"stopped editable", sptr(common.STOPPED), common.CodeSuccess, false},
-		{"failed editable", sptr(common.FAILED), common.CodeSuccess, false},
+		{"no task defaults to unstart", nil, common.CodeSuccess, false, ""},
+		{"created rejected", sptr(common.CREATED), common.CodeDataError, true, "Queued"},
+		{"scheduled rejected", sptr(common.SCHEDULED), common.CodeDataError, true, "Queued"},
+		{"running rejected", sptr(common.RUNNING), common.CodeDataError, true, "Parsing"},
+		{"stopping rejected", sptr(common.STOPPING), common.CodeDataError, true, "Parsing"},
+		{"completed editable", sptr(common.COMPLETED), common.CodeSuccess, false, ""},
+		{"stopped editable", sptr(common.STOPPED), common.CodeSuccess, false, ""},
+		{"failed editable", sptr(common.FAILED), common.CodeSuccess, false, ""},
 	}
 
 	for _, tc := range cases {
@@ -105,7 +106,7 @@ func TestValidateDocumentModifiable_TaskStatuses(t *testing.T) {
 			svc := testDocumentService(t)
 			ctx := documentTestContext(t.Context())
 			doc := &entity.Document{ID: "doc-1"}
-			code, err := svc.validateDocumentModifiable(ctx, db, doc)
+			code, err := svc.validateDocumentModifiable(ctx, doc)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got nil")
@@ -115,6 +116,9 @@ func TestValidateDocumentModifiable_TaskStatuses(t *testing.T) {
 				}
 				if !strings.Contains(err.Error(), "cannot be modified") {
 					t.Fatalf("err = %q missing sentinel phrase", err.Error())
+				}
+				if tc.wantStatusLabel != "" && !strings.Contains(err.Error(), `currently "`+tc.wantStatusLabel+`"`) {
+					t.Fatalf("err = %q missing display status %q", err.Error(), tc.wantStatusLabel)
 				}
 				return
 			}

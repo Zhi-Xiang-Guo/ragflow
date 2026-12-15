@@ -1,4 +1,8 @@
-import { MessageType, WebSearchProvider } from '@/constants/chat';
+import {
+  ChatSessionSource,
+  MessageType,
+  WebSearchProvider,
+} from '@/constants/chat';
 import { IAttachment } from '@/hooks/use-send-message';
 
 export interface IDocumentDownloadInfo {
@@ -49,12 +53,15 @@ export interface PromptConfig {
   brave_api_key?: string;
   exa_api_key?: string;
   firecrawl_api_key?: string;
+  keirolabs_api_key?: string;
   linkup_api_key?: string;
   parallel_api_key?: string;
+  perplexity_api_key?: string;
   querit_api_key?: string;
   search1api_api_key?: string;
   searchapi_api_key?: string;
   serply_api_key?: string;
+  specstream_api_key?: string;
   tavily_api_key?: string;
   youcom_api_key?: string;
   web_search_provider?: WebSearchProvider;
@@ -84,6 +91,7 @@ export interface Variable {
 }
 
 export interface IDialog {
+  config_version?: string;
   create_date: string;
   create_time: number;
   description: string;
@@ -102,6 +110,7 @@ export interface IDialog {
   prompt_type: string;
   status: string;
   tenant_id: string;
+  user_id?: string;
   update_date: string;
   update_time: number;
   keywords_similarity_weight?: number;
@@ -129,19 +138,104 @@ interface Manual {
 }
 
 export interface IConversation {
+  active_turn_id?: string;
   create_date: string;
   create_time: number;
   chat_id: string;
   id: string;
+  user_id?: string;
   avatar: string;
   messages: Message[];
   name: string;
+  source: ChatSessionSource;
   update_date: string;
   update_time: number;
   is_new: true;
 }
 
-export interface Message {
+export type TurnPhase =
+  | 'starting'
+  | 'running'
+  | 'waiting_input'
+  | 'stopping'
+  | 'recovering'
+  | 'completed'
+  | 'failed'
+  | 'interrupted'
+  | 'rejected';
+
+export interface TurnCapabilities {
+  interrupt: boolean;
+  steer: boolean;
+  ask_user: boolean;
+}
+
+export interface TurnQuestion {
+  id: string;
+  header: string;
+  question: string;
+  isOther: boolean;
+  isSecret?: boolean;
+  options?: { label: string; description: string }[];
+}
+
+export interface TurnInteraction {
+  kind: 'steer' | 'question' | 'question_resolved';
+  status: string;
+  summary?: string;
+  request_id?: string;
+  operation_id?: string;
+  questions?: TurnQuestion[];
+}
+
+export interface TurnBlock {
+  block_id: string;
+  attempt_id: string;
+  kind: 'answer' | 'reasoning' | 'tool' | 'interaction' | 'error' | 'truncated';
+  text?: string;
+  call_id?: string;
+  tool?: string;
+  stage?: string;
+  args?: string;
+  duration_ms?: number;
+  exit_code?: number;
+  summary?: string;
+  status?: string;
+  interaction?: TurnInteraction;
+  error_code?: string;
+  message?: string;
+  omitted_blocks?: number;
+  omitted_bytes?: number;
+}
+
+export interface TurnView {
+  version: 1;
+  turn_id: string;
+  phase: TurnPhase;
+  elapsed_ms?: number;
+  blocks: TurnBlock[];
+}
+
+export interface ChatTurn {
+  queue_enabled?: boolean;
+  turn_id?: string;
+  attempt_id?: string;
+  turn_view_version?: number;
+  turn_view?: TurnView;
+  has_turn_view?: boolean;
+  capabilities?: TurnCapabilities;
+  phase?: TurnPhase;
+  status?: string;
+  saved?: boolean;
+  released?: boolean;
+  creation?: 'created' | 'rejected' | 'deleted' | 'not_found' | 'unknown';
+  error_code?: string;
+  interaction?: TurnInteraction;
+  operations?: Record<string, string>;
+  incomplete?: boolean;
+}
+
+export interface Message extends ChatTurn {
   content: string;
   role: MessageType;
   doc_ids?: string[];
@@ -193,11 +287,12 @@ export interface IReferenceObject {
 /** One turn's token cost, reported by a final response or a history message. */
 export interface ITurnUsage {
   prompt_tokens: number;
+  cached_input_tokens?: number;
   completion_tokens: number;
   total_tokens: number;
 }
 
-export interface IAnswer {
+export interface IAnswer extends ChatTurn {
   answer: string;
   attachment?: IAttachment;
   downloads?: IDocumentDownloadInfo[];

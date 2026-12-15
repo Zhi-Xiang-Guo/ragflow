@@ -17,10 +17,10 @@
 package handler
 
 import (
-	"strconv"
+	"errors"
+	"strings"
 
 	"ragflow/internal/common"
-	"ragflow/internal/dao"
 	"ragflow/internal/permission"
 	"ragflow/internal/service"
 
@@ -38,15 +38,15 @@ func NewCompilationTemplateGroupHandler(svc *service.CompilationTemplateGroupSer
 	return &CompilationTemplateGroupHandler{compilationTemplateGroupService: svc}
 }
 
-// List returns the tenant's compilation template groups with their nested
-// templates and pagination.
+// List returns compilation template groups selected by the requested user with
+// their nested templates and pagination.
 //
 //	@Summary List compilation template groups
 //	@Tags compilation template group
 //	@Security ApiKeyAuth
 //	@Param keywords query string false "name keyword filter"
 //	@Param scope query string false "scope filter (file|dataset)"
-//	@Param tenant_id query string false "tenant whose groups are listed (defaults to the current user)"
+//	@Param access_user_id query string false "user ID used to determine the group query scope (defaults to the current user)"
 //	@Param page query int false "page number" default(1)
 //	@Param page_size query int false "items per page" default(30)
 //	@Param orderby query string false "order field" default(create_time)
@@ -55,35 +55,24 @@ func NewCompilationTemplateGroupHandler(svc *service.CompilationTemplateGroupSer
 //	@Success 200 {object} map[string]interface{}
 //	@Router /v1/compilation-template-groups [get]
 func (h *CompilationTemplateGroupHandler) List(c *gin.Context) {
-	user, code, msg := GetUser(c)
-	if code != common.CodeSuccess {
-		common.RespondError(c, code, msg)
+	if !requireRoleAction(c, "agent", permission.ActionRead) {
 		return
 	}
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "30"))
-	if page < 1 {
-		page = 1
+	page, pageSize, err := common.ParsePagination(c.Request.URL.Query())
+	if err != nil {
+		common.RespondError(c, common.CodeArgumentError, err.Error())
+		return
 	}
-	if pageSize < 1 {
-		pageSize = 30
-	}
+
 	keywords := c.Query("keywords")
 	scope := c.Query("scope")
-	tenantID := c.Query("tenant_id")
-	if tenantID == "" {
-		tenantID = user.ID
-	} else if err := permission.NewDatabaseChecker(dao.DB).CheckTenant(
-		c.Request.Context(), tenantID, permission.TenantMember,
-	); err != nil {
-		respondPermissionError(c, err, false)
-		return
-	}
+	ctx := c.Request.Context()
+	accessUserID := c.Query("access_user_id")
 	orderby := c.DefaultQuery("orderby", "create_time")
-	desc := c.DefaultQuery("desc", "true") != "false"
+	desc := !strings.EqualFold(c.DefaultQuery("desc", "true"), "false")
 	terms := orderTermsFromQuery(c, orderby, desc)
 
-	groups, err := h.compilationTemplateGroupService.ListSaved(c.Request.Context(), tenantID, keywords, scope, terms)
+	groups, err := h.compilationTemplateGroupService.ListSaved(ctx, accessUserID, keywords, scope, terms)
 	if err != nil {
 		common.RespondError(c, common.CodeExceptionError, err.Error())
 		return
@@ -113,14 +102,16 @@ func (h *CompilationTemplateGroupHandler) List(c *gin.Context) {
 //	@Success 200 {object} map[string]interface{}
 //	@Router /v1/compilation-template-groups/{group_id} [get]
 func (h *CompilationTemplateGroupHandler) Get(c *gin.Context) {
-	user, code, msg := GetUser(c)
-	if code != common.CodeSuccess {
-		common.RespondError(c, code, msg)
+	if !requireRoleAction(c, "agent", permission.ActionRead) {
 		return
 	}
 	id := c.Param("group_id")
-	group, err := h.compilationTemplateGroupService.GetSaved(c.Request.Context(), user.ID, id)
+	group, err := h.compilationTemplateGroupService.GetSaved(c.Request.Context(), id)
 	if err != nil {
+		if errors.Is(err, permission.ErrPermissionDenied) {
+			common.RespondError(c, common.CodeForbidden, "Permission denied")
+			return
+		}
 		common.RespondError(c, common.CodeExceptionError, err.Error())
 		return
 	}
@@ -140,11 +131,12 @@ func (h *CompilationTemplateGroupHandler) Get(c *gin.Context) {
 //	@Success 200 {object} map[string]interface{}
 //	@Router /v1/compilation-template-groups [post]
 func (h *CompilationTemplateGroupHandler) Save(c *gin.Context) {
-	user, code, msg := GetUser(c)
-	if code != common.CodeSuccess {
-		common.RespondError(c, code, msg)
+	common.StartOperationLog(c, "create_compilation_template_group")
+	defer common.FinishOperationLog(c)
+	if !requireRoleAction(c, "agent", permission.ActionWrite) {
 		return
 	}
+
 	var req service.GroupRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.RespondError(c, common.CodeArgumentError, "Invalid request: "+err.Error())
@@ -154,11 +146,12 @@ func (h *CompilationTemplateGroupHandler) Save(c *gin.Context) {
 		common.RespondError(c, common.CodeDataError, err.Error())
 		return
 	}
-	group, err := h.compilationTemplateGroupService.CreateGroup(c.Request.Context(), user.ID, &req)
+	group, err := h.compilationTemplateGroupService.CreateGroup(c.Request.Context(), &req)
 	if err != nil {
 		common.RespondError(c, common.CodeDataError, err.Error())
 		return
 	}
+	common.SetOperationResource(c, "compilation_template_group_id", group.ID)
 	common.RespondSuccess(c, group, "success")
 }
 
@@ -172,12 +165,14 @@ func (h *CompilationTemplateGroupHandler) Save(c *gin.Context) {
 //	@Success 200 {object} map[string]interface{}
 //	@Router /v1/compilation-template-groups/{group_id} [put]
 func (h *CompilationTemplateGroupHandler) Update(c *gin.Context) {
-	user, code, msg := GetUser(c)
-	if code != common.CodeSuccess {
-		common.RespondError(c, code, msg)
+	common.StartOperationLog(c, "update_compilation_template_group")
+	defer common.FinishOperationLog(c)
+	if !requireRoleAction(c, "agent", permission.ActionWrite) {
 		return
 	}
+
 	id := c.Param("group_id")
+	common.SetOperationResource(c, "compilation_template_group_id", id)
 	var req service.GroupRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.RespondError(c, common.CodeArgumentError, "Invalid request: "+err.Error())
@@ -188,7 +183,7 @@ func (h *CompilationTemplateGroupHandler) Update(c *gin.Context) {
 		return
 	}
 	if req.Name != "" {
-		nameExists, nerr := h.compilationTemplateGroupService.NameExists(c.Request.Context(), user.ID, req.Name, id)
+		nameExists, nerr := h.compilationTemplateGroupService.NameExists(c.Request.Context(), req.Name, id)
 		if nerr != nil {
 			common.RespondError(c, common.CodeExceptionError, nerr.Error())
 			return
@@ -198,8 +193,12 @@ func (h *CompilationTemplateGroupHandler) Update(c *gin.Context) {
 			return
 		}
 	}
-	group, err := h.compilationTemplateGroupService.UpdateGroup(c.Request.Context(), user.ID, id, &req)
+	group, err := h.compilationTemplateGroupService.UpdateGroup(c.Request.Context(), id, &req)
 	if err != nil {
+		if errors.Is(err, permission.ErrPermissionDenied) {
+			common.RespondError(c, common.CodeForbidden, "Permission denied")
+			return
+		}
 		common.RespondError(c, common.CodeDataError, err.Error())
 		return
 	}
@@ -219,14 +218,20 @@ func (h *CompilationTemplateGroupHandler) Update(c *gin.Context) {
 //	@Success 200 {object} map[string]interface{}
 //	@Router /v1/compilation-template-groups/{group_id} [delete]
 func (h *CompilationTemplateGroupHandler) Delete(c *gin.Context) {
-	user, code, msg := GetUser(c)
-	if code != common.CodeSuccess {
-		common.RespondError(c, code, msg)
+	common.StartOperationLog(c, "delete_compilation_template_group")
+	defer common.FinishOperationLog(c)
+	if !requireRoleAction(c, "agent", permission.ActionWrite) {
 		return
 	}
+
 	id := c.Param("group_id")
-	ok, err := h.compilationTemplateGroupService.DeleteGroup(c.Request.Context(), user.ID, id)
+	common.SetOperationResource(c, "compilation_template_group_id", id)
+	ok, err := h.compilationTemplateGroupService.DeleteGroup(c.Request.Context(), id)
 	if err != nil {
+		if errors.Is(err, permission.ErrPermissionDenied) {
+			common.RespondError(c, common.CodeForbidden, "Permission denied")
+			return
+		}
 		common.RespondError(c, common.CodeExceptionError, err.Error())
 		return
 	}

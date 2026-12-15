@@ -38,9 +38,7 @@ func availabilityTestStores(t *testing.T, extraModels ...any) (*gorm.DB, *gorm.D
 	if dsn == "" || esURL == "" {
 		t.Skip("requires RAGFLOW_TEST_MYSQL_DSN (empty test database) and RAGFLOW_TEST_ES_URL")
 	}
-	if err := common.InitLogger("error", common.FileOutput{}, "availability_integration"); err != nil {
-		t.Fatal(err)
-	}
+	common.InitLogger("error", common.FileOutput{}, "availability_integration")
 	openDB := func() *gorm.DB {
 		t.Helper()
 		db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
@@ -204,7 +202,7 @@ func TestDocumentPublicationRejectsActiveStatusChanges(t *testing.T) {
 						t.Run("mixed_batch", func(t *testing.T) {
 							// The same batch still updates an unrelated, idle document.
 							result, _, err := svc.BatchUpdateDocumentStatus(actorCtx, "kb-1", strconv.Itoa(desired), []string{"doc-1", "doc-2"})
-							if err == nil || result["doc-2"].(map[string]string)["status"] != strconv.Itoa(desired) {
+							if err == nil || result["doc-2"].(map[string]string)["status"] != strconv.Itoa(desired) || result["doc-1"].(map[string]string)["error"] == "" {
 								t.Fatalf("mixed batch did not preserve its successful item: result=%v err=%v", result, err)
 							}
 						})
@@ -253,15 +251,19 @@ func TestDocumentPublicationRejectsActiveStatusChanges(t *testing.T) {
 						}
 						assertVisibility(t)
 					})
-					t.Run("same_status_repair", func(t *testing.T) {
-						// Seed a historical mismatch after the status transition.
+					t.Run("same_status", func(t *testing.T) {
+						// A disable may have left visible rows. In the other direction,
+						// all rows can be hidden intentionally by a chunk edit.
 						if err := es.UpdateChunks(ctx, map[string]any{"doc_id": "doc-1"}, map[string]any{"available_int": 1 - desired}, indexName, "kb-1"); err != nil {
 							t.Fatal(err)
 						}
 						if err := setAvailabilityThroughEntry(actorCtx, svc, entry, strconv.Itoa(desired)); err != nil {
 							t.Fatal(err)
 						}
-						assertVisibility(t)
+						got, err := es.Search(ctx, &enginetypes.SearchRequest{IndexNames: []string{indexName}, KbIDs: []string{"kb-1"}, Limit: 10, Filter: map[string]any{"doc_id": "doc-1", "available_int": 1}})
+						if err != nil || len(got.Chunks) != 0 {
+							t.Fatalf("repeat status %d left visible chunks: %v %v", desired, got, err)
+						}
 					})
 				})
 			}
@@ -345,6 +347,16 @@ func TestStatusUpdateSerializesTaskCreation(t *testing.T) {
 				t.Fatalf("disable returned before ES update: %v", statusErr)
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
+			}
+			// A second session must be able to lock the document during ES I/O.
+			probeCtx, stopProbe := context.WithTimeout(ctx, 2*time.Second)
+			err = observer.WithContext(probeCtx).Transaction(func(tx *gorm.DB) error {
+				_, err := dao.NewDocumentDAO().GetByIDForUpdate(probeCtx, tx, docID)
+				return err
+			})
+			stopProbe()
+			if err != nil {
+				t.Fatalf("status switch held a row lock across the store write: %v", err)
 			}
 			start := func(ctx context.Context, id string) error {
 				_, err := svc.ingestionTaskSvc.CreateAndEnqueue(ctx, &entity.IngestionTask{DocumentID: id, DatasetID: kbID, UserID: "user-1"})

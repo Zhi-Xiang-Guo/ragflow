@@ -25,9 +25,9 @@ import (
 	"strings"
 	"time"
 
-	"ragflow/internal/entity"
-
 	"ragflow/internal/common"
+	"ragflow/internal/entity"
+	"ragflow/internal/permission"
 	permissionresponse "ragflow/internal/permission/response"
 	"ragflow/internal/tokenizer"
 
@@ -139,7 +139,7 @@ type OpenAIChatRequest struct {
 	MaxTokens        *int     `json:"max_tokens,omitempty"`
 }
 
-func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID string, bodyBytes []byte) {
+func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, chatID string, bodyBytes []byte) {
 	var req OpenAIChatRequest
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		s.writeArgError(c, err.Error())
@@ -248,7 +248,7 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 		return
 	}
 	dialog := dialogResp.Chat
-	if err := validateChatDatasetAccess(ctx, userID, dialog.KBIDs); err != nil {
+	if err := validateChatDatasetAccess(ctx, dialog.KBIDs); err != nil {
 		code, permissionErr := permissionresponse.NormalizeHidden(err)
 		common.RespondError(c, code, permissionErr.Error())
 		return
@@ -261,7 +261,7 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 		}
 	}
 	if req.Model != "model" {
-		if _, mErr := s.pipeline.ModelFactory.ResolveInfo(ctx, Identity{UserID: userID, TenantID: dialog.TenantID}, entity.ModelTypeChat, resolvedModel); mErr != nil {
+		if _, mErr := s.pipeline.ModelFactory.ResolveInfo(permission.WithTenantID(ctx, dialog.TenantID), entity.ModelTypeChat, resolvedModel); mErr != nil {
 			s.writeArgError(c, fmt.Sprintf("`llm_id` %s doesn't exist", req.Model))
 			return
 		}
@@ -288,7 +288,7 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 
 	completionID := fmt.Sprintf("chatcmpl-%s", openaiReq.ChatID)
 
-	lfClient := LangfuseClientFromTenant(ctx, dialog.TenantID, userID, openaiReq.ChatID, openaiReq.Model)
+	lfClient := LangfuseClientFromTenant(ctx, dialog.TenantID, openaiReq.ChatID, openaiReq.Model)
 	if lfClient != nil {
 		ctx = context.WithValue(ctx, langfuseCtxKey, lfClient)
 		defer func() {
@@ -301,7 +301,7 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 	filteredMessages := s.filterMessages(openaiReq.Messages)
 
 	var docIDsStr string
-	if openaiReq.MetadataCondition != nil {
+	if input := common.ParseAndConvert(openaiReq.MetadataCondition); input != nil {
 		common.Debug("metadata_condition filter started",
 			zap.Any("condition", openaiReq.MetadataCondition))
 		kbIDs := make([]string, 0, len(dialog.KBIDs))
@@ -310,12 +310,23 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 				kbIDs = append(kbIDs, id)
 			}
 		}
-		metas, mdErr := s.pipeline.MetadataSvc.GetFlattedMetaByKBs(ctx, kbIDs)
+		// Only empty/not empty need the document universe.
+		needUniverse := common.MetaConditionsNeedDocUniverse(input.Conditions)
+		metas, universe, mdErr := s.pipeline.MetadataSvc.GetFlattedMetaForFilter(ctx, kbIDs, needUniverse)
 		if mdErr != nil {
 			s.writeDataError(c, fmt.Errorf("metadata_condition: load metadata: %w", mdErr).Error())
 			return
 		}
-		docIDsStr = MetadataConditionToDocIDs(metas, openaiReq.MetadataCondition)
+		fieldTypes, typeErr := s.pipeline.MetadataSvc.GetMetadataFieldTypeNames(ctx, kbIDs)
+		if typeErr != nil {
+			s.writeDataError(c, fmt.Errorf("metadata_condition: load field types: %w", typeErr).Error())
+			return
+		}
+		docIDsStr, err = MetadataConditionToDocIDs(metas, openaiReq.MetadataCondition, fieldTypes, universe)
+		if err != nil {
+			s.writeDataError(c, fmt.Errorf("metadata_condition: %w", err).Error())
+			return
+		}
 		common.Debug("metadata_condition filter ended", zap.String("doc_ids", docIDsStr))
 	}
 
@@ -335,13 +346,14 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 	}
 
 	chatKwargs := openAIChatKwargs(&req, needReference, docIDsStr)
-	asyncResults, asyncErr := s.pipeline.AsyncChat(ctx, userID, dialog, filteredMessages, openaiReq.Stream, chatKwargs)
+	asyncResults, asyncErr := s.pipeline.AsyncChat(ctx, dialog, filteredMessages, openaiReq.Stream, chatKwargs)
 	if asyncErr != nil {
 		s.writeDataError(c, asyncErr.Error())
 		return
 	}
 
 	if stream {
+		common.FinishOperationLog(c)
 		events := make(chan OpenAIStreamEvent, 16)
 		go func() {
 			defer close(events)
@@ -569,10 +581,12 @@ func (s *OpenAIChatService) filterMessages(messages []map[string]interface{}) []
 	return out
 }
 
+// citationMarkerRe matches the "##N$$" citation markers stripped from answers.
+var citationMarkerRe = regexp.MustCompile(`##\d+\$\$`)
+
 // cleanCitationMarkers strips "##N$$" markers from the answer.
 func cleanCitationMarkers(s string) string {
-	citationMarkerRegex := regexp.MustCompile(`##\d+\$\$`)
-	return citationMarkerRegex.ReplaceAllString(s, "")
+	return citationMarkerRe.ReplaceAllString(s, "")
 }
 
 // isContentDelta filters out "[DONE]" leaked by some drivers.

@@ -1,5 +1,7 @@
 import { Operator } from '@/constants/agent';
 import { cloneDeepWith, get, isPlainObject } from 'lodash';
+import { embeddedToolName, isPerplexityOperator } from './perplexity-tool-name';
+import { isOctenOperator } from './octen-tool-name';
 
 const apiKeyOperators = [
   Operator.TavilySearch,
@@ -21,6 +23,13 @@ const nodeLabelApiKeyOperators: string[] = [
   Operator.SofyaSearch,
 ];
 
+const WebhookSecretFields = {
+  token: 'token_value',
+  basic_auth: 'password',
+  jwt: 'secret',
+  hmac: 'secret',
+} as const;
+
 function isQueritOperator(value: unknown) {
   if (typeof value !== 'string') {
     return false;
@@ -41,6 +50,39 @@ function isSearch1APIOperator(value: unknown) {
   );
 }
 
+function isSearchApiOperator(value: unknown) {
+  if (typeof value !== 'string') {
+    return false;
+  }
+
+  return ['searchapi', 'searchapisearch'].includes(
+    value.replace(/_/g, '').toLowerCase(),
+  );
+}
+
+function isSpecStreamOperator(value: unknown) {
+  if (typeof value !== 'string') {
+    return false;
+  }
+
+  return ['specstream', 'specstreamsearch', 'specstreamextract'].includes(
+    value.replace(/_/g, '').toLowerCase(),
+  );
+}
+
+function isAnySearchOperator(value: unknown) {
+  if (typeof value !== 'string') {
+    return false;
+  }
+
+  return [
+    'anysearch',
+    'anysearchsearch',
+    'anysearchdiscover',
+    'anysearchextract',
+  ].includes(value.replace(/_/g, '').toLowerCase());
+}
+
 function isNodeLabelApiKeyOperator(value: unknown) {
   if (typeof value !== 'string') {
     return false;
@@ -49,10 +91,38 @@ function isNodeLabelApiKeyOperator(value: unknown) {
   return (
     isQueritOperator(value) ||
     isSearch1APIOperator(value) ||
+    isSearchApiOperator(value) ||
+    isOctenOperator(value) ||
+    isSpecStreamOperator(value) ||
+    isAnySearchOperator(value) ||
+    isPerplexityOperator(value) ||
     nodeLabelApiKeyOperators.includes(value)
   );
 }
 
+/** Returns a copy with recognized webhook credentials blanked. */
+function clearWebhookSecrets(value: Record<string, any>) {
+  const security = value.security;
+  if (!isPlainObject(security)) {
+    return;
+  }
+
+  let changed = false;
+  const sanitizedSecurity = { ...security };
+  for (const [section, field] of Object.entries(WebhookSecretFields)) {
+    const auth = sanitizedSecurity[section];
+    if (isPlainObject(auth) && auth[field]) {
+      sanitizedSecurity[section] = { ...auth, [field]: '' };
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    return { ...value, security: sanitizedSecurity };
+  }
+}
+
+/** Returns a copy of the DSL with recognized credentials removed. */
 export function clearSensitiveFields<T>(obj: T): T {
   return cloneDeepWith(obj, (value) => {
     if (!isPlainObject(value)) {
@@ -62,7 +132,12 @@ export function clearSensitiveFields<T>(obj: T): T {
     if (
       (apiKeyOperators.includes(value.component_name) ||
         isQueritOperator(value.component_name) ||
-        isSearch1APIOperator(value.component_name)) &&
+        isSearch1APIOperator(value.component_name) ||
+        isAnySearchOperator(embeddedToolName(value)) ||
+        isPerplexityOperator(embeddedToolName(value)) ||
+        isSearchApiOperator(embeddedToolName(value)) ||
+        isOctenOperator(embeddedToolName(value)) ||
+        isSpecStreamOperator(embeddedToolName(value))) &&
       get(value, 'params.api_key')
     ) {
       return { ...value, params: { ...value.params, api_key: '' } };
@@ -82,6 +157,11 @@ export function clearSensitiveFields<T>(obj: T): T {
           },
         },
       };
+    }
+
+    const sanitizedWebhookForm = clearWebhookSecrets(value);
+    if (sanitizedWebhookForm) {
+      return sanitizedWebhookForm;
     }
   });
 }

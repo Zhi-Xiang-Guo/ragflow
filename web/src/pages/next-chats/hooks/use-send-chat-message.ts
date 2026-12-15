@@ -11,15 +11,21 @@ import { useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams } from 'react-router';
 import { v4 as uuid } from 'uuid';
-import { runChatCompletionStream } from '../chat-stream/run-stream';
 import {
-  useChatPendingInput,
+  runChatCompletionStream,
+  queueMessage,
+  sendNow,
+  stopTurn,
+} from '../chat-stream/run-stream';
+import {
+  type QueuedMessage,
   useChatStreamMessages,
   useChatStreamStore,
   useIsChatStreaming,
 } from '../chat-stream/store';
 import { resolveResendOptions } from '../utils';
 import { useCreateConversationBeforeSendMessage } from './use-chat-url';
+import { useRegenerationAutoScroll } from './use-regeneration-auto-scroll';
 import { useFindPrologueFromDialogList } from './use-select-conversation-list';
 import { useUploadFile } from './use-upload-file';
 
@@ -66,7 +72,7 @@ export const useCurrentChatSession = () => {
   };
 };
 
-export const useSendMessage = () => {
+export const useSendMessage = (userId: string, activeTurnId?: string) => {
   const { conversationId } = useGetChatSearchParams();
   const { t } = useTranslation();
   const { handleInputChange, value, setValue } = useHandleMessageInputChange();
@@ -85,23 +91,43 @@ export const useSendMessage = () => {
   } = useCurrentChatSession();
 
   const appendQuestion = useChatStreamStore((state) => state.appendQuestion);
-  const failStream = useChatStreamStore((state) => state.failStream);
-  const consumePendingInput = useChatStreamStore(
-    (state) => state.consumePendingInput,
-  );
-  const pendingInput = useChatPendingInput(conversationId);
   const removeMessageFromStore = useChatStreamStore(
     (state) => state.removeMessageById,
   );
   const hydrateFromServer = useChatStreamStore(
     (state) => state.hydrateFromServer,
   );
-  const stopStream = useChatStreamStore((state) => state.stopStream);
+  const makeEntry = useCallback(
+    (
+      sessionId: string,
+      message: IMessage,
+      options: NextMessageInputOnPressEnterParameter,
+    ): QueuedMessage => ({
+      sessionId,
+      chatId: chatId ?? '',
+      userId,
+      clientMessageId: message.id,
+      question: message.content,
+      files: message.files,
+      tenantId: currentDialog.tenant_id,
+      modelId: currentDialog.llm_id,
+      datasets: [...(currentDialog.dataset_ids ?? [])],
+      configVersion: currentDialog.config_version,
+      llmSetting: { ...currentDialog.llm_setting },
+      enableThinking: options.enableThinking,
+      enableInternet: options.enableInternet,
+    }),
+    [chatId, userId, currentDialog],
+  );
 
-  // The regenerate button lives in the transcript, which has no access to the
-  // input box's thinking / internet toggles. Remember what the last send used
-  // so a retry keeps the same options instead of silently dropping them.
-  const lastSendOptionsRef = useRef<NextMessageInputOnPressEnterParameter>({});
+  const last = messages.at(-1);
+  const restoring =
+    !!activeTurnId &&
+    !isStreaming &&
+    last?.turn_id === activeTurnId &&
+    last.role === MessageType.User &&
+    !last.released &&
+    last.status !== 'failed';
 
   const sendMessage = useCallback(
     async ({
@@ -115,37 +141,15 @@ export const useSendMessage = () => {
     } & NextMessageInputOnPressEnterParameter) => {
       const sessionId = currentConversationId ?? conversationId;
 
-      lastSendOptionsRef.current = { enableInternet, enableThinking };
-
       const { ok, aborted } = await runChatCompletionStream({
+        ...makeEntry(sessionId, message, { enableThinking, enableInternet }),
         conversationId: sessionId,
-        chatId,
-        question: message.content,
-        files: message.files,
-        enableThinking,
-        enableInternet,
-        llmSetting: currentDialog?.llm_setting,
       });
-
-      if (!ok && !aborted) {
-        // The failure can land long after the page unmounted or after the user
-        // switched conversations, so don't write to the input box here: park the
-        // text on the failing session instead, and tell the user something went
-        // wrong wherever they currently are.
-        failStream(sessionId, message.content);
+      if (!ok && !aborted)
         notification.error({ message: t('message.requestError') });
-      }
     },
-    [conversationId, chatId, failStream, t, currentDialog?.llm_setting],
+    [conversationId, makeEntry, t],
   );
-
-  // Hand a failed question back to the input box, but only once the box is
-  // empty so a message the user is currently typing is never clobbered.
-  useEffect(() => {
-    if (!pendingInput || trim(value) !== '') return;
-    consumePendingInput(conversationId);
-    setValue(pendingInput);
-  }, [pendingInput, value, conversationId, consumePendingInput, setValue]);
 
   const removeMessageById = useCallback(
     (messageId: string) => {
@@ -154,11 +158,24 @@ export const useSendMessage = () => {
     [conversationId, removeMessageFromStore],
   );
 
+  const { startAutoScroll } = useRegenerationAutoScroll({
+    conversationId,
+    messages,
+    isStreaming,
+    containerRef: messageContainerRef,
+  });
+
   // Regenerating re-asks the same question as a new turn instead of rewriting
   // the original exchange, so every earlier answer stays in the transcript.
   const regenerateMessage = useCallback(
     (message: Message) => {
-      if (isStreaming) return;
+      if (
+        !userId ||
+        restoring ||
+        isStreaming ||
+        useChatStreamStore.getState().sessions[conversationId]?.queue?.length
+      )
+        return;
 
       const questionMessage: IMessage = {
         content: message.content,
@@ -168,13 +185,25 @@ export const useSendMessage = () => {
         conversationId,
       };
 
+      startAutoScroll();
       appendQuestion(conversationId, questionMessage);
       sendMessage({
         message: questionMessage,
-        ...resolveResendOptions(lastSendOptionsRef.current),
+        ...resolveResendOptions(
+          useChatStreamStore.getState().sessions[conversationId]?.lastOptions ??
+            {},
+        ),
       });
     },
-    [conversationId, isStreaming, appendQuestion, sendMessage],
+    [
+      conversationId,
+      userId,
+      isStreaming,
+      appendQuestion,
+      sendMessage,
+      startAutoScroll,
+      restoring,
+    ],
   );
 
   const { createConversationBeforeSendMessage } =
@@ -184,8 +213,24 @@ export const useSendMessage = () => {
     async ({
       enableThinking,
       enableInternet,
+      immediate,
     }: NextMessageInputOnPressEnterParameter) => {
-      if (trim(value) === '' || isStreaming) return;
+      if (!userId || restoring || !trim(value) || isUploading) return;
+      const entry = useChatStreamStore.getState().sessions[conversationId];
+      if (entry?.isStreaming || entry?.queue?.length) {
+        if (entry.isStreaming && entry.messages.at(-1)?.turn_view_version !== 1)
+          return;
+        const message = makeEntry(
+          conversationId,
+          { content: value.trim(), files, id: uuid(), role: MessageType.User },
+          { enableThinking, enableInternet },
+        );
+        if (!queueMessage(message)) return;
+        setValue('');
+        clearFiles();
+        if (immediate) void sendNow(conversationId, message.clientMessageId);
+        return;
+      }
 
       const data = await createConversationBeforeSendMessage(value);
 
@@ -252,7 +297,11 @@ export const useSendMessage = () => {
     },
     [
       value,
-      isStreaming,
+      restoring,
+      userId,
+      isUploading,
+      conversationId,
+      makeEntry,
       createConversationBeforeSendMessage,
       appendQuestion,
       hydrateFromServer,
@@ -265,8 +314,21 @@ export const useSendMessage = () => {
   );
 
   const stopOutputMessage = useCallback(() => {
-    stopStream(conversationId);
-  }, [conversationId, stopStream]);
+    void stopTurn(conversationId);
+  }, [conversationId]);
+
+  const sendQueuedMessage = useCallback(() => {
+    const first =
+      useChatStreamStore.getState().sessions[conversationId]?.queue?.[0];
+    if (
+      first &&
+      first.userId === userId &&
+      first.tenantId === currentDialog.tenant_id &&
+      first.chatId === chatId
+    ) {
+      void sendNow(conversationId, first.clientMessageId);
+    }
+  }, [conversationId, userId, currentDialog.tenant_id, chatId]);
 
   return {
     handlePressEnter,
@@ -275,6 +337,7 @@ export const useSendMessage = () => {
     setValue,
     regenerateMessage,
     sendLoading: isStreaming,
+    restoring,
     virtualizer,
     messageContainerRef,
     messages,
@@ -284,5 +347,6 @@ export const useSendMessage = () => {
     removeFile,
     hydrateFromServer,
     stopOutputMessage,
+    sendQueuedMessage,
   };
 };

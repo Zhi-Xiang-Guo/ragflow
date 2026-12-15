@@ -18,6 +18,9 @@ func TestUpdateChunksRejectsIncompleteSuccessResponse(t *testing.T) {
 		{"timeout", `{"updated":1,"timed_out":true,"failures":[]}`, true},
 		{"version_conflict", `{"updated":1,"version_conflicts":1,"failures":[]}`, true},
 		{"item_failure", `{"updated":1,"failures":[{"cause":{"type":"es_rejected_execution_exception"}}]}`, true},
+		{"no_matching_chunks", `{"updated":0}`, false},
+		{"missing_result", `{}`, true},
+		{"null_result", `null`, true},
 		{"malformed_result", `{`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

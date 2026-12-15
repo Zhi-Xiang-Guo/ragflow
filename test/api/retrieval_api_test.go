@@ -44,8 +44,9 @@ func createRESTRetrievalFixture(t *testing.T) retrievalFixture {
 		f.documentIDs = append(f.documentIDs, docID)
 		for j := range 2 {
 			content := fmt.Sprintf("Coriander botanical archive records dataset %s document %d entry %d.", id, i, j)
-			added := object(t, restOK(t, restCall(t, TestConfig, http.MethodPost, "/datasets/"+id+"/documents/"+docID+"/chunks", apiObject{"content": content}, nil))["data"])
-			chunk := object(t, added["chunk"])
+			chunkPath := "/datasets/" + id + "/documents/" + docID + "/chunks"
+			restOK(t, restCall(t, TestConfig, http.MethodPost, chunkPath, apiObject{"content": content}, nil))
+			chunk := waitForRESTChunk(t, chunkPath, content)
 			chunkID, ok := chunk["id"].(string)
 			if !ok || chunkID == "" {
 				t.Fatal("chunk lacks nonempty id")
@@ -267,9 +268,9 @@ func TestRESTRetrievalPaginationAndOptions(t *testing.T) {
 		updates apiObject
 		message string
 	}{
-		{apiObject{"rerank_candidates_count": 0}, "must be greater than or equal to page"},
-		{apiObject{"rerank_candidates_count": -1}, "must be greater than or equal to page"},
-		{apiObject{"page": 3, "page_size": 30}, "must be greater than or equal to page"},
+		{apiObject{"rerank_candidates_count": 0}, "requested page starts at or beyond the candidate pool"},
+		{apiObject{"rerank_candidates_count": -1}, "requested page starts at or beyond the candidate pool"},
+		{apiObject{"page": 4, "page_size": 30}, "requested page starts at or beyond the candidate pool"},
 		{apiObject{"rerank_id": uniqueName("missing_rerank")}, "failed to get rerank model"},
 	} {
 		body := f.request()

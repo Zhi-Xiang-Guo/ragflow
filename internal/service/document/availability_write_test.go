@@ -26,9 +26,10 @@ type zeroCountAvailabilityEngine struct {
 // fails; a later database failure cannot undo those external writes.
 type availabilityRecoveryEngine struct {
 	fakeChatDocEngine
-	rows         map[string]int
-	updates      int
-	failUpdateAt int
+	rows          map[string]int
+	updates       int
+	failLastBatch bool
+	onUpdate      func()
 }
 
 func (e *availabilityRecoveryEngine) ChunkStoreExists(context.Context, string, string) (bool, error) {
@@ -50,10 +51,16 @@ func (e *availabilityRecoveryEngine) Search(_ context.Context, req *enginetypes.
 
 func (e *availabilityRecoveryEngine) UpdateChunks(_ context.Context, condition, values map[string]any, _, _ string) error {
 	e.updates++
-	if e.updates == e.failUpdateAt {
+	if e.onUpdate != nil {
+		fn := e.onUpdate
+		e.onUpdate = nil
+		fn()
+	}
+	ids := condition["id"].([]string)
+	if e.failLastBatch && len(ids) == 1 && values["available_int"].(int) == 0 {
 		return errors.New("injected index batch failure")
 	}
-	for _, id := range condition["id"].([]string) {
+	for _, id := range ids {
 		e.rows[id] = values["available_int"].(int)
 	}
 	return nil
@@ -69,93 +76,106 @@ func setAvailabilityThroughEntry(ctx context.Context, svc *DocumentService, entr
 	return err
 }
 
-func TestDocumentAvailabilitySameStatusRepairsIndex(t *testing.T) {
+func TestDocumentAvailabilityKeepsManualChunkSwitches(t *testing.T) {
 	for _, entry := range []string{"single", "batch"} {
-		for _, status := range []string{"0", "1"} {
-			t.Run(entry+"/"+status, func(t *testing.T) {
-				db := setupServiceTestDB(t)
-				pushServiceDB(t, db)
-				insertTestKB(t, "kb-1", "tenant-1", 1, 0, 0)
-				insertTestDoc(t, "doc-1", "kb-1", 0, 0)
-				if err := db.Model(&entity.Document{}).Where("id = ?", "doc-1").Update("status", status).Error; err != nil {
-					t.Fatal(err)
-				}
-				want, _ := strconv.Atoi(status)
-				eng := &availabilityRecoveryEngine{rows: map[string]int{"source": 1 - want}}
-				svc := testDocumentService(t)
-				svc.docEngine = eng
-				if err := setAvailabilityThroughEntry(documentTestContext(t.Context()), svc, entry, status); err != nil {
-					t.Fatal(err)
-				}
-				persisted, err := dao.NewDocumentDAO().GetByID(t.Context(), db, "doc-1")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if persisted.Status == nil || *persisted.Status != status {
-					t.Fatalf("same-status repair changed database status: %v, want %s", persisted.Status, status)
-				}
-				if eng.rows["source"] != want {
-					t.Fatalf("successful same-status request left index availability=%d, want %d", eng.rows["source"], want)
-				}
-			})
-		}
+		t.Run(entry, func(t *testing.T) {
+			db := setupServiceTestDB(t)
+			pushServiceDB(t, db)
+			insertTestKB(t, "kb-1", "tenant-1", 1, 0, 2)
+			insertTestDoc(t, "doc-1", "kb-1", 0, 2)
+			eng := &availabilityRecoveryEngine{rows: map[string]int{"hidden": 0, "visible": 1}}
+			svc := testDocumentService(t)
+			svc.docEngine = eng
+			if err := setAvailabilityThroughEntry(documentTestContext(t.Context()), svc, entry, "1"); err != nil {
+				t.Fatal(err)
+			}
+			if eng.updates != 0 || eng.rows["hidden"] != 0 {
+				t.Fatalf("repeat enable rewrote chunks: %v", eng.rows)
+			}
+		})
 	}
 }
 
+func TestDocumentAvailabilityRepeatingDisableHidesStaleChunks(t *testing.T) {
+	db := setupServiceTestDB(t)
+	pushServiceDB(t, db)
+	insertTestKB(t, "kb-1", "tenant-1", 1, 0, 0)
+	insertTestDoc(t, "doc-1", "kb-1", 0, 0)
+	if err := db.Model(&entity.Document{}).Where("id = ?", "doc-1").Update("status", "0").Error; err != nil {
+		t.Fatal(err)
+	}
+	eng := &availabilityRecoveryEngine{rows: map[string]int{"late": 1}}
+	svc := testDocumentService(t)
+	svc.docEngine = eng
+	if err := setAvailabilityThroughEntry(documentTestContext(t.Context()), svc, "batch", "0"); err != nil {
+		t.Fatal(err)
+	}
+	if eng.rows["late"] != 0 {
+		t.Fatal("the disabled document still has a visible chunk")
+	}
+}
+
+// A committed index write may precede the count update. A failed switch
+// has to compensate those chunks too, including a partially applied prefix.
 func TestDocumentAvailabilityRecoversAfterPartialFailure(t *testing.T) {
-	for _, failure := range []string{"index_batch", "database_update"} {
-		for _, previous := range []int{0, 1} {
-			t.Run(fmt.Sprintf("%s/previous=%d", failure, previous), func(t *testing.T) {
-				db := setupServiceTestDB(t)
-				pushServiceDB(t, db)
-				insertTestKB(t, "kb-1", "tenant-1", 1, 0, 1001)
-				insertTestDoc(t, "doc-1", "kb-1", 0, 1001)
-				if err := db.Model(&entity.Document{}).Where("id = ?", "doc-1").Update("status", strconv.Itoa(previous)).Error; err != nil {
+	for _, failure := range []string{"index_batch", "database_update", "new_task", "retried_task", "canceled"} {
+		t.Run(failure, func(t *testing.T) {
+			db := setupServiceTestDB(t)
+			pushServiceDB(t, db)
+			count := int64(sourceChunkAvailabilityBatchSize + 1)
+			if failure == "database_update" {
+				count = 0 // The counter update is still pending.
+			}
+			insertTestKB(t, "kb-1", "tenant-1", 1, 0, count)
+			insertTestDoc(t, "doc-1", "kb-1", 0, count)
+			eng := &availabilityRecoveryEngine{rows: make(map[string]int)}
+			for i := range sourceChunkAvailabilityBatchSize + 1 {
+				eng.rows[fmt.Sprintf("chunk-%04d", i)] = 1
+			}
+			svc := testDocumentService(t)
+			svc.docEngine = eng
+			ctx, cancel := context.WithCancel(documentTestContext(t.Context()))
+			defer cancel()
+			switch failure {
+			case "canceled":
+				eng.onUpdate = cancel
+			case "index_batch":
+				eng.failLastBatch = true
+			case "database_update":
+				if err := db.Callback().Update().Before("gorm:update").Register("test:failed_status_update", func(tx *gorm.DB) {
+					tx.AddError(errors.New("injected database update failure"))
+				}); err != nil {
 					t.Fatal(err)
 				}
-				eng := &availabilityRecoveryEngine{rows: make(map[string]int)}
-				for i := range 1001 {
-					eng.rows[fmt.Sprintf("chunk-%04d", i)] = previous
+			case "new_task":
+				eng.onUpdate = func() {
+					insertTestIngestionTaskWithStatus(t, "task-1", "user-1", "doc-1", "kb-1", common.CREATED)
 				}
-				svc := testDocumentService(t)
-				svc.docEngine = eng
-				if failure == "index_batch" {
-					eng.failUpdateAt = 2
-				}
-				if failure == "database_update" {
-					if err := db.Callback().Update().Before("gorm:update").Register("test:failed_status_update", func(tx *gorm.DB) {
-						tx.AddError(errors.New("injected database update failure"))
-					}); err != nil {
+			case "retried_task":
+				// A retry may already have returned to the same terminal status.
+				insertTestIngestionTaskWithStatus(t, "task-1", "user-1", "doc-1", "kb-1", common.FAILED)
+				eng.onUpdate = func() {
+					if err := db.Model(&entity.IngestionTask{}).Where("id = ?", "task-1").Update("pipeline_log_id", "another-run").Error; err != nil {
 						t.Fatal(err)
 					}
 				}
-				ctx := documentTestContext(t.Context())
-				if err := setAvailabilityThroughEntry(ctx, svc, "batch", strconv.Itoa(1-previous)); err == nil {
-					t.Fatal("injected failure was acknowledged as success")
+			}
+			if err := setAvailabilityThroughEntry(ctx, svc, "batch", "0"); err == nil {
+				t.Fatal("switch unexpectedly succeeded")
+			}
+			doc, err := dao.NewDocumentDAO().GetByID(t.Context(), db, "doc-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if *doc.Status != "1" || eng.updates < 2 {
+				t.Fatalf("status=%s updates=%d, want a compensated write", *doc.Status, eng.updates)
+			}
+			for id, available := range eng.rows {
+				if available != 1 {
+					t.Fatalf("%s was not restored", id)
 				}
-				var persisted entity.Document
-				if err := db.Where("id = ?", "doc-1").Take(&persisted).Error; err != nil {
-					t.Fatal(err)
-				}
-				if *persisted.Status != strconv.Itoa(previous) || eng.rows["chunk-0000"] == previous {
-					t.Fatalf("expected unchanged database status with a changed index batch: status=%s index=%d", *persisted.Status, eng.rows["chunk-0000"])
-				}
-				eng.failUpdateAt = 0
-				if failure == "database_update" {
-					db.Callback().Update().Remove("test:failed_status_update")
-				}
-				// Explicitly restoring the DB's old status must repair every row,
-				// including a batch that succeeded before the failure.
-				if err := setAvailabilityThroughEntry(ctx, svc, "batch", strconv.Itoa(previous)); err != nil {
-					t.Fatal(err)
-				}
-				for id, available := range eng.rows {
-					if available != previous {
-						t.Fatalf("%s remains available=%d after successful recovery to %d", id, available, previous)
-					}
-				}
-			})
-		}
+			}
+		})
 	}
 }
 

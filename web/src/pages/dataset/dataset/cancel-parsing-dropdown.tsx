@@ -7,7 +7,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { RAGFlowTooltip } from '@/components/ui/tooltip';
 import { IngestionTaskStatus } from '@/constants/knowledge';
 import {
   useGetDocumentFilter,
@@ -31,13 +30,13 @@ const CancelScopeStatuses: Record<CancelScope, IngestionTaskStatus[]> = {
 function useCancelParsingTasks() {
   const { t } = useTranslation();
   const { id: datasetId } = useParams();
-  const { statusCounts } = useGetDocumentFilter();
+  const { parsingCount, pendingCount } = useGetDocumentFilter();
   const { stopAllDocuments } = useStopAllDocuments();
   const [confirmScope, setConfirmScope] = useState<CancelScope | null>(null);
 
   const counts: Record<CancelScope, number> = {
-    [CancelScope.Parsing]: statusCounts[IngestionTaskStatus.RUNNING] ?? 0,
-    [CancelScope.Pending]: statusCounts[IngestionTaskStatus.SCHEDULED] ?? 0,
+    [CancelScope.Parsing]: parsingCount,
+    [CancelScope.Pending]: pendingCount,
   };
 
   const showConfirm = useCallback((scope: CancelScope) => {
@@ -124,16 +123,12 @@ export function CancelParsingDropdown() {
   return (
     <>
       <DropdownMenu>
-        <RAGFlowTooltip
-          asChild
-          tooltip={t('knowledgeDetails.cancelParsingTasks')}
-        >
-          <DropdownMenuTrigger asChild>
-            <Button variant="outline" size="icon">
-              <Pause />
-            </Button>
-          </DropdownMenuTrigger>
-        </RAGFlowTooltip>
+        <DropdownMenuTrigger asChild>
+          <Button variant="outline">
+            <Pause />
+            {t('knowledgeDetails.cancelParsingTasks')}
+          </Button>
+        </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-auto min-w-56">
           <CancelScopeItem
             scope={CancelScope.Parsing}
